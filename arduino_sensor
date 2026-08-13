@@ -1,0 +1,1294 @@
+/**
+ * ==========================================================================================
+ * SiAbsen — Firmware ESP32 + Fingerprint (R307/AS608) + OLED + Buzzer
+ * MTs Salafiyah Purwakarta
+ * ------------------------------------------------------------------------------------------
+ * VERSI PERBAIKAN (v2) — fokus: SCAN JARI TIDAK LAGI "KADANG TERDETEKSI, KADANG TIDAK"
+ * ==========================================================================================
+ *
+ * PENYEBAB UTAMA BUG LAMA (dan perbaikannya):
+ *
+ * 1) ALAT SIBUK INTERNETAN, JADI JARI TIDAK KEBACA  ← ini biang keroknya
+ *    Versi lama menembak 4 request HTTPS terpisah ke Firestore (enroll, hapus, sesi, jadwal),
+ *    masing-masing dengan handshake TLS sendiri (±0,8–1,5 detik dan MEMBLOKIR total).
+ *    Total alat bisa "buta" 3–5 detik tiap siklus. Kalau jari ditempel pas di jendela itu,
+ *    sensor sama sekali tidak dipoll -> kelihatannya "tidak terdeteksi".
+ *    FIX: keempat dokumen sekarang diambil SEKALIGUS dalam SATU request `:batchGet`
+ *         (1 handshake saja, bukan 4). Ditambah:
+ *         - scan jari dicek DULU di awal tiap putaran loop (prioritas tertinggi),
+ *         - kalau ada jari menempel saat jadwal polling tiba, polling DITUNDA,
+ *         - langsung scan lagi begitu request selesai.
+ *
+ * 2) GAMBAR JARI GAGAL DIKONVERSI DIANGGAP "TIDAK ADA JARI"
+ *    Versi lama: `image2Tz()` gagal -> return -1 -> diperlakukan sama seperti "tidak ada jari",
+ *    jadi TIDAK ADA feedback sama sekali (tidak bunyi, layar diam) padahal jari sudah ditempel.
+ *    FIX: pembacaan sekarang dicoba sampai 4 kali (`kenaliJari()`) dan setiap hasil akhir
+ *         selalu diberi feedback bunyi + tampilan.
+ *
+ * 3) PARSING JSON JEBOL DIAM-DIAM
+ *    `StaticJsonDocument<768>` terlalu kecil untuk balasan Firestore (nama dokumen Firestore
+ *    saja sudah panjang). Kalau kapasitas habis, deserializeJson gagal -> status sesi TIDAK
+ *    pernah ter-update -> presensi ditolak "Belum Ada Sesi Aktif" padahal sesi sudah dibuka.
+ *    FIX: pakai DynamicJsonDocument berkapasitas cukup + pembaca field yang aman
+ *         (ambilString/ambilAngka/ambilBool) yang tidak error kalau field kosong.
+ *
+ * 4) JAM NTP GAGAL SINKRON TAPI TETAP DIPAKAI
+ *    Kalau NTP gagal, `time()` masih 1970 -> dokumen presensi tersimpan dengan tanggal 1970,
+ *    dan jadwal otomatis bisa membuka sesi di jam ngawur.
+ *    FIX: ada `waktuValid()`. Semua yang bergantung jam (presensi, jadwal otomatis) diblokir
+ *         sampai jam benar-benar sinkron, dan NTP di-resync otomatis kalau belum valid.
+ *
+ * 5) DOBEL ABSEN / "GAGAL KIRIM" PALSU
+ *    Kalau cek "sudah absen?" gagal karena jaringan (HTTP -1), versi lama menganggap "belum absen"
+ *    lalu POST -> ditolak Firestore 409 -> layar bilang "Gagal Kirim" padahal sebenarnya SUDAH absen.
+ *    FIX: hasil cek dibedakan 3 keadaan (sudah / belum / tidak diketahui), dan HTTP 409
+ *         (ALREADY_EXISTS) sekarang dibaca sebagai "sudah absen", bukan error.
+ *
+ * 6) LAIN-LAIN
+ *    - WiFi power-save dimatikan (`WiFi.setSleep(false)`) -> koneksi HTTPS jauh lebih stabil/cepat.
+ *    - Timeout HTTP dipasang, jadi tidak menggantung lama saat sinyal jelek.
+ *    - Reconnect WiFi tidak lagi memblokir sampai 20 detik.
+ *    - `tungguJariDiangkat()` dipertahankan (anti "jari ghaib" / sisa kontak jari sebelumnya).
+ *    - Auto-restart kalau request Firestore gagal berturut-turut (heap TLS terfragmentasi).
+ *
+ * ------------------------------------------------------------------------------------------
+ * POLA BUNYI BUZZER (sama seperti proyek Ziran, biar konsisten):
+ *    Hadir / sukses ............... 1 beep pendek
+ *    Terlambat .................... 2 beep pendek
+ *    Sudah absen hari ini ......... 1 beep panjang
+ *    Jari tidak terdaftar ......... 2 beep panjang
+ *    Peringatan (sesi belum aktif,
+ *      scan ulang, offline) ....... 1 beep pendek
+ *    Error / gagal simpan ......... 1 beep panjang tegas
+ *
+ * ------------------------------------------------------------------------------------------
+ * SETUP WAJIB SEBELUM UPLOAD:
+ *  - Firebase Authentication -> Sign-in method -> Anonymous: ON
+ *  - Ganti WIFI_SSID, WIFI_PASSWORD, FIREBASE_API_KEY, FIREBASE_PROJECT_ID di bawah
+ *  - fingerprintId yang didaftarkan harus SAMA dengan field `fingerprintId` dokumen guru
+ *    di koleksi `teachers` (diatur lewat halaman Kelola Guru)
+ *  - Cek buzzer-mu LOW-trigger atau HIGH-trigger (lihat BUZZER_LOW_TRIGGER)
+ *
+ * LIBRARY (Library Manager Arduino IDE):
+ *  - Adafruit Fingerprint Sensor Library
+ *  - Adafruit GFX Library
+ *  - Adafruit SSD1306
+ *  - ArduinoJson (v6 atau v7)
+ * ==========================================================================================
+ */
+
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <ArduinoJson.h>
+#include <Adafruit_Fingerprint.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <time.h>
+
+// ===================== KONFIGURASI — WAJIB DIGANTI ======================
+const char* WIFI_SSID           = "MASUKAN PUNYA ANDA";
+const char* WIFI_PASSWORD       = "MASUKAN PUNYA ANDA";
+const char* FIREBASE_API_KEY    = "MASUKAN PUNYA ANDA";
+const char* FIREBASE_PROJECT_ID = "MASUKAN PUNYA ANDA";
+// ========================================================================
+
+// ===================== PIN & LAYAR ======================
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define SDA_PIN 18
+#define SCL_PIN 19
+#define FINGER_RX_PIN 16   // RX ESP32  <- TX sensor
+#define FINGER_TX_PIN 17   // TX ESP32  -> RX sensor
+#define BUZZER_PIN 23
+
+// Sebagian modul buzzer aktif itu LOW-trigger (nyala saat LOW, diam saat HIGH).
+// Kalau buzzer bunyi terus begitu ESP32 dinyalakan -> modulmu low-trigger, biarkan true.
+#define BUZZER_LOW_TRIGGER true
+
+#if BUZZER_LOW_TRIGGER
+  #define BUZZER_ON  LOW
+  #define BUZZER_OFF HIGH
+#else
+  #define BUZZER_ON  HIGH
+  #define BUZZER_OFF LOW
+#endif
+
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+HardwareSerial mySerial(2);
+Adafruit_Fingerprint finger = Adafruit_Fingerprint(&mySerial);
+
+// ===================== STATE AUTH ======================
+String idToken = "";
+unsigned long tokenObtainedAt = 0;
+const unsigned long TOKEN_TTL_MS = 50UL * 60UL * 1000UL; // refresh sebelum kadaluwarsa 1 jam
+
+// ===================== PENJADWALAN LOOP ======================
+// Semua perintah & status dibaca SEKALIGUS dalam 1 request batchGet tiap interval ini.
+const unsigned long POLL_INTERVAL_MS = 2500;
+unsigned long lastPoll = 0;
+unsigned long lastClockTick = 0;
+unsigned long lastCekWaktu = 0;
+
+// Heartbeat: alat menulis dokumen `device_logs/heartbeat` secara berkala supaya halaman
+// "Perangkat" di web bisa menampilkan status Online walaupun sedang tidak ada yang absen.
+// (Sebelumnya log hanya ditulis saat ada scan -> status selalu "Tidak terhubung".)
+unsigned long lastHeartbeat = 0;
+const unsigned long HEARTBEAT_INTERVAL_MS = 180000UL; // 3 menit (ambang "online" di web: 5 menit)
+
+// ===================== STATE SESI PRESENSI ======================
+bool  sesiSedangAktif     = false;
+String namaSesiAktif      = "";
+long  jamMulaiSesiEpoch   = 0;    // epoch detik UTC saat sesi dimulai
+int   toleransiMenitSesi  = 15;
+bool  sesiSelesaiHariIni  = false; // true kalau sesi hari ini DIAKHIRI MANUAL oleh admin
+
+// ===================== STATE JADWAL OTOMATIS ======================
+bool   jadwalAktif           = false;
+String jadwalNamaSesi        = "Sesi Otomatis";
+int    jadwalToleransiMenit  = 15;
+int    jadwalJamBukaMenit    = -1;  // menit sejak 00:00 WIB, -1 = belum diatur / tidak valid
+int    jadwalJamTutupMenit   = -1;
+String jadwalHariAktif       = "1111111"; // index0=Minggu ... index6=Sabtu (sama dengan tm_wday)
+
+// ===================== STATE PERINTAH DARI WEB ======================
+bool permintaanEnrollMenunggu = false;
+int  permintaanHapusId        = 0;
+
+// ===================== KESEHATAN KONEKSI ======================
+int gagalBerturutTurutFirestore = 0;
+const int BATAS_GAGAL_BERTURUT_SEBELUM_RESTART = 12;
+
+// ===================== HASIL CEK PRESENSI ======================
+enum StatusAbsen { ABSEN_BELUM = 0, ABSEN_SUDAH = 1, ABSEN_TIDAK_DIKETAHUI = -1 };
+
+// ===================== PROTOTIPE FUNGSI ======================
+void  hubungkanWiFi(bool tampilkanDiLayar);
+void  loginAnonim();
+void  sinkronWaktu();
+bool  waktuValid();
+String tanggalHariIni();
+String waktuIsoSekarang();
+String jamSekarangFormatted();
+void  tampilkanPesan(String baris1, String baris2);
+void  tampilkanLayarSiaga();
+
+void  beep(int durasiMs);
+void  beepPola(int jumlah, int durasiMs, int jedaMs);
+void  bunyiSukses();
+void  bunyiTerlambat();
+void  bunyiDuplikat();
+void  bunyiBelumDaftar();
+void  bunyiError();
+void  bunyiPeringatan();
+
+bool  adaJariMenempel();
+void  tungguJariDiangkat();
+int   kenaliJari();
+bool  layaniSidikJari();
+
+bool  sinkronPerintahDanStatus();
+bool  terapkanPayloadBatchGet(String payload);
+void  terapkanFieldSesi(JsonObject f);
+void  terapkanFieldJadwal(JsonObject f);
+void  terapkanFieldEnroll(JsonObject f);
+void  terapkanFieldHapus(JsonObject f);
+String ambilString(JsonObject f, const char* key);
+long   ambilAngka(JsonObject f, const char* key, long nilaiDefault);
+bool   ambilBool(JsonObject f, const char* key, bool nilaiDefault);
+
+void  jalankanJadwalOtomatis();
+void  bukaSesiOtomatis();
+void  tutupSesiOtomatis();
+int   parseJamKeMenit(String jam);
+long  parseIsoKeEpoch(String iso);
+long  hitungEpochUtc(int tahun, int bulan, int hari, int jam, int menit, int detik);
+
+void  prosesPresensi(int fingerprintId);
+StatusAbsen cekSudahAbsenHariIni(String docId);
+int   tulisAttendanceMasuk(String docId, int fingerprintId, String tanggal, String status);
+void  kirimLogPerangkat(int fingerprintId, bool sukses, String keterangan);
+void  kirimHeartbeat();
+
+void  jalankanModeEnrollment();
+void  jalankanHapusSidikJari(int fingerprintId);
+void  laporStatusEnroll(String status, int fingerprintId, String pesan);
+void  laporStatusHapus(String status, String pesan);
+int   cariIdKosongTerkecil();
+void  catatHasilRequestFirestore(int httpCode);
+void  siapkanHttps(WiFiClientSecure &client, HTTPClient &https, String url);
+
+/* ==========================================================================================
+ *  SETUP
+ * ========================================================================================== */
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, BUZZER_OFF); // pastikan diam saat boot
+
+  Wire.begin(SDA_PIN, SCL_PIN);
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println("OLED gagal terdeteksi!");
+    while (1) { delay(1000); }
+  }
+  tampilkanPesan("SiAbsen", "Mulai...");
+
+  mySerial.begin(57600, SERIAL_8N1, FINGER_RX_PIN, FINGER_TX_PIN);
+  finger.begin(57600);
+  delay(200);
+
+  // Sensor kadang butuh beberapa kali percobaan setelah power-on, jangan langsung menyerah.
+  bool sensorOk = false;
+  for (int i = 0; i < 5 && !sensorOk; i++) {
+    sensorOk = finger.verifyPassword();
+    if (!sensorOk) delay(400);
+  }
+  if (sensorOk) {
+    finger.getTemplateCount();
+    Serial.print("Sensor fingerprint OK. Template tersimpan: ");
+    Serial.println(finger.templateCount);
+  } else {
+    Serial.println("Sensor fingerprint TIDAK ditemukan. Cek kabel RX/TX (16/17) & tegangan 3.3V.");
+    tampilkanPesan("ERROR", "Sensor!");
+    bunyiError();
+    while (1) { delay(1000); }
+  }
+
+  hubungkanWiFi(true);
+  sinkronWaktu();
+  loginAnonim();
+
+  kirimHeartbeat();          // langsung tandai online begitu alat menyala
+  lastHeartbeat = millis();
+
+  tampilkanPesan("Alat", "Siap!");
+  bunyiSukses();
+  delay(800);
+}
+
+/* ==========================================================================================
+ *  LOOP UTAMA
+ *  Urutan prioritas: (1) scan jari, (2) jam OLED, (3) housekeeping, (4) polling Firestore.
+ *  Polling hanya SATU request per siklus dan akan ditunda kalau ada jari menempel.
+ * ========================================================================================== */
+void loop() {
+  // ---------- 1. PRIORITAS UTAMA: layani sidik jari ----------
+  if (layaniSidikJari()) return;
+
+  // ---------- 2. Refresh jam di layar tiap detik ----------
+  if (millis() - lastClockTick >= 1000) {
+    lastClockTick = millis();
+    tampilkanLayarSiaga();
+  }
+
+  // ---------- 3. Housekeeping (WiFi / token / jam) ----------
+  if (WiFi.status() != WL_CONNECTED) {
+    tampilkanPesan("WiFi Putus", "Sambung...");
+    hubungkanWiFi(false);
+    return;
+  }
+  if (idToken == "" || millis() - tokenObtainedAt > TOKEN_TTL_MS) {
+    loginAnonim();
+    return;
+  }
+  if (!waktuValid() && millis() - lastCekWaktu > 30000) {
+    lastCekWaktu = millis();
+    sinkronWaktu();
+    return;
+  }
+
+  // ---------- 4. Polling gabungan ke Firestore (1 request untuk 4 dokumen) ----------
+  if (millis() - lastPoll > POLL_INTERVAL_MS) {
+    // Ada yang mau absen? Dahulukan orangnya, polling nanti saja.
+    if (adaJariMenempel()) return;
+
+    lastPoll = millis();
+    bool sinkronOk = sinkronPerintahDanStatus();
+
+    if (sinkronOk) {
+      if (permintaanEnrollMenunggu) {
+        permintaanEnrollMenunggu = false;
+        Serial.println("[loop] Permintaan enrollment terdeteksi.");
+        jalankanModeEnrollment();
+        return;
+      }
+      if (permintaanHapusId > 0) {
+        int idHapus = permintaanHapusId;
+        permintaanHapusId = 0;
+        Serial.print("[loop] Permintaan hapus ID #"); Serial.println(idHapus);
+        jalankanHapusSidikJari(idHapus);
+        return;
+      }
+      jalankanJadwalOtomatis();
+    }
+
+    // Kabari web bahwa alat masih hidup (dikirim jarang, tidak mengganggu scan)
+    if (millis() - lastHeartbeat > HEARTBEAT_INTERVAL_MS && !adaJariMenempel()) {
+      lastHeartbeat = millis();
+      kirimHeartbeat();
+    }
+    return; // langsung ulang loop -> scan jari dicek lagi sesegera mungkin
+  }
+
+  delay(15);
+}
+
+/* ==========================================================================================
+ *  BUZZER
+ * ========================================================================================== */
+void beep(int durasiMs) {
+  digitalWrite(BUZZER_PIN, BUZZER_ON);
+  delay(durasiMs);
+  digitalWrite(BUZZER_PIN, BUZZER_OFF);
+}
+void beepPola(int jumlah, int durasiMs, int jedaMs) {
+  for (int i = 0; i < jumlah; i++) {
+    beep(durasiMs);
+    if (i < jumlah - 1) delay(jedaMs);
+  }
+}
+void bunyiSukses()      { beepPola(1, 150, 0);   }
+void bunyiTerlambat()   { beepPola(2, 120, 100); }
+void bunyiDuplikat()    { beep(400);             }
+void bunyiBelumDaftar() { beepPola(2, 300, 150); }
+void bunyiError()       { beep(600);             }
+void bunyiPeringatan()  { beep(200);             }
+
+/* ==========================================================================================
+ *  PEMBACAAN SIDIK JARI (bagian yang paling banyak diperbaiki)
+ * ========================================================================================== */
+
+/** Cek cepat: ada jari menempel di kaca sensor? Dipakai untuk menunda polling jaringan. */
+bool adaJariMenempel() {
+  return finger.getImage() == FINGERPRINT_OK;
+}
+
+/** Tunggu kaca sensor benar-benar kosong sebelum lanjut ke scan berikutnya (anti "jari ghaib"). */
+void tungguJariDiangkat() {
+  unsigned long mulai = millis();
+  while (finger.getImage() != FINGERPRINT_NOFINGER) {
+    delay(40);
+    if (millis() - mulai > 5000) break; // safety timeout kalau sensor kotor/nyangkut
+  }
+  delay(120);
+}
+
+/**
+ * Coba kenali jari yang sedang menempel, dengan BEBERAPA KALI PERCOBAAN.
+ * Ini kunci perbaikan "kadang tidak terdeteksi": satu kali gagal konversi/gagal cocok
+ * TIDAK langsung dianggap gagal, tapi diulang dengan pengambilan gambar baru.
+ *
+ * Return:
+ *   >0  = ID sidik jari yang cocok
+ *   -2  = gambar bagus tapi tidak ada yang cocok di memori sensor (kemungkinan belum terdaftar)
+ *   -1  = tidak sempat dapat gambar layak (jari terlalu cepat diangkat / posisi meleset)
+ */
+int kenaliJari() {
+  const int MAKS_PERCOBAAN = 4;
+  bool pernahDapatTemplate = false;
+
+  for (int percobaan = 1; percobaan <= MAKS_PERCOBAAN; percobaan++) {
+    // --- ambil gambar (tunggu maksimal 1 detik per percobaan) ---
+    uint8_t p = finger.getImage();
+    unsigned long t0 = millis();
+    while (p != FINGERPRINT_OK && millis() - t0 < 1000) {
+      if (p == FINGERPRINT_NOFINGER && percobaan > 1) break; // jari sudah diangkat, hentikan
+      delay(30);
+      p = finger.getImage();
+    }
+    if (p != FINGERPRINT_OK) {
+      if (p == FINGERPRINT_NOFINGER) break;
+      continue;
+    }
+
+    // --- konversi ke template ---
+    if (finger.image2Tz(1) != FINGERPRINT_OK) {
+      delay(60);
+      continue; // kualitas gambar kurang -> ambil gambar baru, JANGAN langsung menyerah
+    }
+    pernahDapatTemplate = true;
+
+    // --- cocokkan ke database sensor ---
+    if (finger.fingerSearch() == FINGERPRINT_OK) {
+      return finger.fingerID;
+    }
+    delay(80);
+  }
+
+  return pernahDapatTemplate ? -2 : -1;
+}
+
+/**
+ * Dipanggil di awal setiap putaran loop().
+ * Return true kalau ada jari yang ditangani (berhasil/gagal), supaya loop langsung diulang.
+ */
+bool layaniSidikJari() {
+  if (finger.getImage() != FINGERPRINT_OK) return false; // tidak ada jari -> lanjut kerjaan lain
+
+  int hasil = kenaliJari();
+
+  // --- Jari tidak dikenali sama sekali ---
+  if (hasil == -1) {
+    Serial.println("[scan] Jari terdeteksi tapi gambar kurang layak.");
+    tampilkanPesan("Kurang Pas", "Ulangi");
+    bunyiPeringatan();
+    tungguJariDiangkat();
+    return true;
+  }
+  if (hasil == -2) {
+    Serial.println("[scan] Jari tidak cocok dengan data di sensor.");
+    tampilkanPesan("Tidak Dikenal", "Ulangi");
+    bunyiBelumDaftar();
+    kirimLogPerangkat(0, false, "Sidik jari tidak cocok dengan data di sensor");
+    tungguJariDiangkat();
+    return true;
+  }
+
+  // --- Jari dikenali ---
+  Serial.print("[scan] Dikenali! ID: "); Serial.println(hasil);
+
+  if (!waktuValid()) {
+    tampilkanPesan("Jam Belum", "Sinkron");
+    bunyiError();
+    sinkronWaktu();
+    tungguJariDiangkat();
+    return true;
+  }
+
+  if (!sesiSedangAktif) {
+    tampilkanPesan("Belum Ada", "Sesi");
+    bunyiPeringatan();
+    kirimLogPerangkat(hasil, false, "Scan ditolak, sesi presensi belum dibuka");
+    tungguJariDiangkat();
+    return true;
+  }
+
+  prosesPresensi(hasil);
+  tungguJariDiangkat();
+  return true;
+}
+
+/* ==========================================================================================
+ *  SINKRONISASI KE FIRESTORE — SATU REQUEST UNTUK EMPAT DOKUMEN (:batchGet)
+ * ========================================================================================== */
+
+/** Siapkan objek HTTPS dengan timeout yang wajar supaya tidak menggantung lama. */
+void siapkanHttps(WiFiClientSecure &client, HTTPClient &https, String url) {
+  client.setInsecure();
+  https.setReuse(false);
+  https.setConnectTimeout(8000);
+  https.setTimeout(8000);
+  https.begin(client, url);
+  https.addHeader("Authorization", "Bearer " + idToken);
+}
+
+/**
+ * Ambil sekaligus: sesi_aktif/current, jadwal_otomatis/current,
+ * enroll_requests/current, delete_requests/current.
+ * Return true kalau request berhasil (HTTP 200).
+ */
+bool sinkronPerintahDanStatus() {
+  if (WiFi.status() != WL_CONNECTED || idToken == "") return false;
+
+  String basePath = "projects/" + String(FIREBASE_PROJECT_ID) + "/databases/(default)/documents/";
+  String url = "https://firestore.googleapis.com/v1/" + basePath.substring(0, basePath.length() - 1) +
+               ":batchGet?key=" + String(FIREBASE_API_KEY);
+
+  String body = String("{\"documents\":[") +
+                "\"" + basePath + "sesi_aktif/current\"," +
+                "\"" + basePath + "jadwal_otomatis/current\"," +
+                "\"" + basePath + "enroll_requests/current\"," +
+                "\"" + basePath + "delete_requests/current\"]}";
+
+  WiFiClientSecure client;
+  HTTPClient https;
+  siapkanHttps(client, https, url);
+  https.addHeader("Content-Type", "application/json");
+
+  int code = https.POST(body);
+  catatHasilRequestFirestore(code);
+
+  if (code != 200) {
+    Serial.print("[sinkron] Gagal. HTTP code: "); Serial.println(code);
+    https.end();
+    return false; // penting: JANGAN ubah state apa pun kalau request gagal
+  }
+
+  String payload = https.getString();
+  https.end();
+
+  return terapkanPayloadBatchGet(payload);
+}
+
+/** Terjemahkan balasan :batchGet menjadi state alat. Dipisah supaya mudah diuji & dibaca. */
+bool terapkanPayloadBatchGet(String payload) {
+  DynamicJsonDocument doc(8192);
+  DeserializationError err = deserializeJson(doc, payload);
+  if (err) {
+    Serial.print("[sinkron] JSON gagal diparse: "); Serial.println(err.c_str());
+    return false;
+  }
+
+  // Reset perintah; status sesi/jadwal hanya di-reset kalau dokumennya memang tidak ada.
+  permintaanEnrollMenunggu = false;
+  permintaanHapusId        = 0;
+  bool sesiDitemukan   = false;
+  bool jadwalDitemukan = false;
+
+  JsonArray arr = doc.as<JsonArray>();
+  for (JsonObject item : arr) {
+    if (!item["found"].is<JsonObject>()) continue; // dokumen belum pernah dibuat (missing)
+
+    JsonObject found = item["found"];
+    String name = found["name"].as<String>();
+    JsonObject f = found["fields"];
+
+    if (name.endsWith("/sesi_aktif/current")) {
+      sesiDitemukan = true;
+      terapkanFieldSesi(f);
+    } else if (name.endsWith("/jadwal_otomatis/current")) {
+      jadwalDitemukan = true;
+      terapkanFieldJadwal(f);
+    } else if (name.endsWith("/enroll_requests/current")) {
+      terapkanFieldEnroll(f);
+    } else if (name.endsWith("/delete_requests/current")) {
+      terapkanFieldHapus(f);
+    }
+  }
+
+  if (!sesiDitemukan) {   // belum pernah ada sesi sama sekali
+    sesiSedangAktif    = false;
+    sesiSelesaiHariIni = false;
+  }
+  if (!jadwalDitemukan) { // admin belum pernah mengatur jadwal otomatis
+    jadwalAktif = false;
+  }
+
+  return true;
+}
+
+/** Terjemahkan field dokumen sesi_aktif/current ke variabel global. */
+void terapkanFieldSesi(JsonObject f) {
+  String status      = ambilString(f, "status");
+  String tanggalSesi = ambilString(f, "tanggal");
+  bool tanggalMasihHariIni = (tanggalSesi == tanggalHariIni());
+
+  // Pengaman: kalau admin lupa klik "Akhiri Sesi" kemarin, sesi lama tidak dianggap aktif lagi
+  // begitu tanggal berganti (tanpa ini semua guru bisa kecatat "terlambat" di hari baru).
+  sesiSedangAktif = (status == "aktif") && tanggalMasihHariIni;
+
+  // Kalau sesi diakhiri MANUAL oleh admin, jadwal otomatis tidak boleh membukanya lagi hari ini.
+  bool diakhiriOtomatis = ambilBool(f, "diakhiriOtomatis", false);
+  sesiSelesaiHariIni = (status == "selesai") && tanggalMasihHariIni && !diakhiriOtomatis;
+
+  namaSesiAktif      = ambilString(f, "namaSesi");
+  toleransiMenitSesi = (int)ambilAngka(f, "toleransiMenit", 15);
+  jamMulaiSesiEpoch  = parseIsoKeEpoch(ambilString(f, "jamMulai"));
+}
+
+/** Terjemahkan field dokumen jadwal_otomatis/current ke variabel global. */
+void terapkanFieldJadwal(JsonObject f) {
+  jadwalAktif = ambilBool(f, "aktif", false);
+
+  String nama = ambilString(f, "namaSesi");
+  if (nama.length() > 0) jadwalNamaSesi = nama;
+
+  jadwalToleransiMenit = (int)ambilAngka(f, "toleransiMenit", 15);
+  jadwalJamBukaMenit   = parseJamKeMenit(ambilString(f, "jamBuka"));
+  jadwalJamTutupMenit  = parseJamKeMenit(ambilString(f, "jamTutup"));
+
+  String hari = ambilString(f, "hariAktif");
+  if (hari.length() == 7) jadwalHariAktif = hari;
+}
+
+void terapkanFieldEnroll(JsonObject f) {
+  permintaanEnrollMenunggu = (ambilString(f, "status") == "menunggu");
+}
+
+void terapkanFieldHapus(JsonObject f) {
+  if (ambilString(f, "status") == "menunggu") {
+    permintaanHapusId = (int)ambilAngka(f, "fingerprintId", 0);
+  }
+}
+
+/* ---- Pembaca field Firestore yang aman (tidak error kalau field tidak ada) ---- */
+String ambilString(JsonObject f, const char* key) {
+  if (f.isNull()) return "";
+  JsonVariant v = f[key];
+  if (v.isNull()) return "";
+  if (!v["stringValue"].isNull())    return v["stringValue"].as<String>();
+  if (!v["timestampValue"].isNull()) return v["timestampValue"].as<String>();
+  return "";
+}
+
+long ambilAngka(JsonObject f, const char* key, long nilaiDefault) {
+  if (f.isNull()) return nilaiDefault;
+  JsonVariant v = f[key];
+  if (v.isNull()) return nilaiDefault;
+  // Firestore REST mengirim integerValue sebagai STRING, ArduinoJson otomatis mengonversinya.
+  if (!v["integerValue"].isNull()) return v["integerValue"].as<long>();
+  if (!v["doubleValue"].isNull())  return (long)v["doubleValue"].as<double>();
+  return nilaiDefault;
+}
+
+bool ambilBool(JsonObject f, const char* key, bool nilaiDefault) {
+  if (f.isNull()) return nilaiDefault;
+  JsonVariant v = f[key];
+  if (v.isNull()) return nilaiDefault;
+  if (!v["booleanValue"].isNull()) return v["booleanValue"].as<bool>();
+  return nilaiDefault;
+}
+
+/** Hitung kegagalan request Firestore; restart sendiri kalau macet total (heap TLS penuh). */
+void catatHasilRequestFirestore(int httpCode) {
+  bool berhasil = (httpCode == 200 || httpCode == 404 || httpCode == 409);
+  if (berhasil) {
+    gagalBerturutTurutFirestore = 0;
+    return;
+  }
+
+  gagalBerturutTurutFirestore++;
+  Serial.print("[kesehatan] Request gagal (HTTP "); Serial.print(httpCode);
+  Serial.print("), berturut-turut ke-"); Serial.print(gagalBerturutTurutFirestore);
+  Serial.print(" | heap bebas: "); Serial.println(ESP.getFreeHeap());
+
+  if (gagalBerturutTurutFirestore >= BATAS_GAGAL_BERTURUT_SEBELUM_RESTART) {
+    Serial.println("[kesehatan] Terlalu sering gagal -> restart otomatis.");
+    tampilkanPesan("Restart", "Otomatis");
+    delay(1000);
+    ESP.restart();
+  }
+}
+
+/* ==========================================================================================
+ *  JADWAL OTOMATIS (buka/tutup sesi sendiri sesuai jam yang diatur admin)
+ *  Catatan: data jadwal sudah diambil di sinkronPerintahDanStatus(), jadi di sini
+ *  TIDAK ada request tambahan -> loop tetap ringan.
+ * ========================================================================================== */
+void jalankanJadwalOtomatis() {
+  if (!jadwalAktif) return;
+  if (jadwalJamBukaMenit < 0 || jadwalJamTutupMenit < 0) return;
+  if (!waktuValid()) return; // jangan buka sesi kalau jam belum sinkron NTP
+
+  time_t now = time(nullptr);
+  struct tm* t = localtime(&now);
+  int menitSekarang = t->tm_hour * 60 + t->tm_min;
+  int hariIndex = t->tm_wday; // 0=Minggu ... 6=Sabtu
+
+  if (hariIndex < 0 || hariIndex >= (int)jadwalHariAktif.length() ||
+      jadwalHariAktif.charAt(hariIndex) != '1') {
+    return; // hari ini bukan hari aktif sesuai jadwal
+  }
+
+  bool dalamRentang = (menitSekarang >= jadwalJamBukaMenit && menitSekarang < jadwalJamTutupMenit);
+
+  // --- Buka sesi otomatis ---
+  // Kalau admin mengakhiri sesi secara MANUAL, keputusan itu dihormati (tidak dibuka lagi hari ini).
+  if (dalamRentang && !sesiSedangAktif && !sesiSelesaiHariIni) {
+    bukaSesiOtomatis();
+    // Update state lokal langsung supaya alat siap menerima presensi tanpa menunggu polling berikutnya.
+    sesiSedangAktif    = true;
+    namaSesiAktif      = jadwalNamaSesi;
+    toleransiMenitSesi = jadwalToleransiMenit;
+    jamMulaiSesiEpoch  = (long)now;
+    return;
+  }
+
+  // --- Tutup sesi otomatis ---
+  if (menitSekarang >= jadwalJamTutupMenit && sesiSedangAktif) {
+    tutupSesiOtomatis();
+    sesiSedangAktif = false;
+  }
+}
+
+/** Buat/timpa sesi_aktif/current untuk membuka sesi otomatis. */
+void bukaSesiOtomatis() {
+  String url = "https://firestore.googleapis.com/v1/projects/" + String(FIREBASE_PROJECT_ID) +
+               "/databases/(default)/documents/sesi_aktif/current?key=" + String(FIREBASE_API_KEY);
+
+  StaticJsonDocument<512> doc;
+  JsonObject fields = doc.createNestedObject("fields");
+  fields["status"]["stringValue"]           = "aktif";
+  fields["namaSesi"]["stringValue"]         = jadwalNamaSesi;
+  fields["toleransiMenit"]["integerValue"]  = jadwalToleransiMenit;
+  fields["jamMulai"]["timestampValue"]      = waktuIsoSekarang();
+  fields["tanggal"]["stringValue"]          = tanggalHariIni();
+  fields["dibukaOtomatis"]["booleanValue"]  = true;
+  fields["diakhiriOtomatis"]["booleanValue"] = false;
+
+  String body;
+  serializeJson(doc, body);
+
+  WiFiClientSecure client;
+  HTTPClient https;
+  siapkanHttps(client, https, url);
+  https.addHeader("Content-Type", "application/json");
+  int code = https.sendRequest("PATCH", body); // tanpa updateMask = timpa penuh / buat baru
+  https.end();
+  catatHasilRequestFirestore(code);
+
+  if (code == 200) {
+    Serial.println("[jadwal] Sesi DIBUKA otomatis.");
+    tampilkanPesan("Sesi Dibuka", "Otomatis");
+    bunyiSukses();
+    delay(1000);
+  } else {
+    Serial.print("[jadwal] Gagal buka sesi otomatis. HTTP: "); Serial.println(code);
+  }
+}
+
+/** Tandai sesi_aktif/current selesai secara otomatis (field lain dipertahankan untuk riwayat). */
+void tutupSesiOtomatis() {
+  String url = "https://firestore.googleapis.com/v1/projects/" + String(FIREBASE_PROJECT_ID) +
+               "/databases/(default)/documents/sesi_aktif/current" +
+               "?key=" + String(FIREBASE_API_KEY) +
+               "&updateMask.fieldPaths=status" +
+               "&updateMask.fieldPaths=selesaiAt" +
+               "&updateMask.fieldPaths=diakhiriOtomatis";
+
+  StaticJsonDocument<256> doc;
+  JsonObject fields = doc.createNestedObject("fields");
+  fields["status"]["stringValue"]            = "selesai";
+  fields["selesaiAt"]["timestampValue"]      = waktuIsoSekarang();
+  fields["diakhiriOtomatis"]["booleanValue"] = true;
+
+  String body;
+  serializeJson(doc, body);
+
+  WiFiClientSecure client;
+  HTTPClient https;
+  siapkanHttps(client, https, url);
+  https.addHeader("Content-Type", "application/json");
+  int code = https.sendRequest("PATCH", body);
+  https.end();
+  catatHasilRequestFirestore(code);
+
+  if (code == 200) {
+    Serial.println("[jadwal] Sesi DITUTUP otomatis.");
+    tampilkanPesan("Sesi Ditutup", "Otomatis");
+    bunyiPeringatan();
+    delay(1000);
+  } else {
+    Serial.print("[jadwal] Gagal tutup sesi otomatis. HTTP: "); Serial.println(code);
+  }
+}
+
+/** "HH:MM" -> menit sejak 00:00. Return -1 kalau format tidak valid. */
+int parseJamKeMenit(String jam) {
+  int pemisah = jam.indexOf(':');
+  if (pemisah < 1) return -1;
+  int jamAngka   = jam.substring(0, pemisah).toInt();
+  int menitAngka = jam.substring(pemisah + 1).toInt();
+  if (jamAngka < 0 || jamAngka > 23 || menitAngka < 0 || menitAngka > 59) return -1;
+  return jamAngka * 60 + menitAngka;
+}
+
+/** "YYYY-MM-DDTHH:MM:SS(.sss)Z" (UTC) -> epoch detik. */
+long parseIsoKeEpoch(String iso) {
+  if (iso.length() < 19) return 0;
+  int tahun = iso.substring(0, 4).toInt();
+  int bulan = iso.substring(5, 7).toInt();
+  int hari  = iso.substring(8, 10).toInt();
+  int jam   = iso.substring(11, 13).toInt();
+  int menit = iso.substring(14, 16).toInt();
+  int detik = iso.substring(17, 19).toInt();
+  if (bulan < 1 || bulan > 12) return 0;
+  return hitungEpochUtc(tahun, bulan, hari, jam, menit, detik);
+}
+
+/** Hitung epoch UTC manual (timegm tidak tersedia di sebagian toolchain ESP32). */
+long hitungEpochUtc(int tahun, int bulan, int hari, int jam, int menit, int detik) {
+  static const int hariKumulatif[] = { 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 };
+  bool kabisat = (tahun % 4 == 0 && (tahun % 100 != 0 || tahun % 400 == 0));
+
+  long hariSejak1970 = 0;
+  for (int y = 1970; y < tahun; y++) {
+    bool yKabisat = (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0));
+    hariSejak1970 += yKabisat ? 366 : 365;
+  }
+  hariSejak1970 += hariKumulatif[bulan - 1];
+  if (bulan > 2 && kabisat) hariSejak1970 += 1;
+  hariSejak1970 += (hari - 1);
+
+  return hariSejak1970 * 86400L + (long)jam * 3600L + (long)menit * 60L + detik;
+}
+
+/* ==========================================================================================
+ *  LOGIKA PRESENSI (MASUK SAJA — satu dokumen per guru per hari)
+ * ========================================================================================== */
+void prosesPresensi(int fingerprintId) {
+  if (WiFi.status() != WL_CONNECTED || idToken == "") {
+    tampilkanPesan("Offline", "Cek WiFi");
+    bunyiPeringatan();
+    return;
+  }
+
+  String tanggal = tanggalHariIni();
+  String docId   = String(fingerprintId) + "_" + tanggal;
+
+  StatusAbsen cek = cekSudahAbsenHariIni(docId);
+  if (cek == ABSEN_SUDAH) {
+    tampilkanPesan("Sudah Absen", "Hari Ini");
+    bunyiDuplikat();
+    kirimLogPerangkat(fingerprintId, true, "Scan ditolak, guru ini sudah absen hari ini");
+    return;
+  }
+  // Kalau cek == ABSEN_TIDAK_DIKETAHUI (jaringan bermasalah) tetap dicoba tulis;
+  // Firestore akan menolak dengan 409 kalau ternyata sudah ada -> ditangani di bawah.
+
+  String status = "hadir";
+  if (sesiSedangAktif && jamMulaiSesiEpoch > 0) {
+    time_t sekarang = time(nullptr);
+    long batasToleransi = jamMulaiSesiEpoch + (long)toleransiMenitSesi * 60;
+    status = ((long)sekarang > batasToleransi) ? "terlambat" : "hadir";
+  }
+
+  int hasil = tulisAttendanceMasuk(docId, fingerprintId, tanggal, status);
+
+  if (hasil == 200) {
+    tampilkanPesan(status == "hadir" ? "Hadir!" : "Terlambat", "ID #" + String(fingerprintId));
+    if (status == "terlambat") bunyiTerlambat();
+    else                       bunyiSukses();
+    kirimLogPerangkat(fingerprintId, true, "Presensi masuk (" + status + ")");
+  } else if (hasil == 409) {
+    // Dokumen sudah ada -> sebenarnya guru ini SUDAH absen, bukan error.
+    tampilkanPesan("Sudah Absen", "Hari Ini");
+    bunyiDuplikat();
+    kirimLogPerangkat(fingerprintId, true, "Scan ditolak, presensi hari ini sudah tercatat");
+  } else {
+    tampilkanPesan("Gagal Kirim", "Coba Lagi");
+    bunyiError();
+    kirimLogPerangkat(fingerprintId, false, "Gagal kirim presensi masuk (HTTP " + String(hasil) + ")");
+  }
+}
+
+/* ==========================================================================================
+ *  FIRESTORE REST — TULIS
+ * ========================================================================================== */
+
+/** Cek apakah dokumen presensi hari ini sudah ada. */
+StatusAbsen cekSudahAbsenHariIni(String docId) {
+  String url = "https://firestore.googleapis.com/v1/projects/" + String(FIREBASE_PROJECT_ID) +
+               "/databases/(default)/documents/attendance/" + docId + "?key=" + String(FIREBASE_API_KEY);
+
+  WiFiClientSecure client;
+  HTTPClient https;
+  siapkanHttps(client, https, url);
+  int code = https.GET();
+  https.end();
+  catatHasilRequestFirestore(code);
+
+  if (code == 200) return ABSEN_SUDAH;
+  if (code == 404) return ABSEN_BELUM;
+  return ABSEN_TIDAK_DIKETAHUI; // jaringan bermasalah -> jangan simpulkan apa pun
+}
+
+/** Buat dokumen presensi masuk. Return HTTP code (200 sukses, 409 sudah ada). */
+int tulisAttendanceMasuk(String docId, int fingerprintId, String tanggal, String status) {
+  String url = "https://firestore.googleapis.com/v1/projects/" + String(FIREBASE_PROJECT_ID) +
+               "/databases/(default)/documents/attendance?documentId=" + docId +
+               "&key=" + String(FIREBASE_API_KEY);
+
+  StaticJsonDocument<512> doc;
+  JsonObject fields = doc.createNestedObject("fields");
+  // Catatan desain: `teacherId` di sistem ini SAMA DENGAN fingerprintId (dalam bentuk teks).
+  fields["teacherId"]["stringValue"]  = String(fingerprintId);
+  fields["tanggal"]["stringValue"]    = tanggal;
+  fields["status"]["stringValue"]     = status;
+  fields["jamMasuk"]["timestampValue"] = waktuIsoSekarang();
+
+  String body;
+  serializeJson(doc, body);
+
+  int code = 0;
+  // Dicoba maksimal 2x: kegagalan jaringan sesaat tidak langsung bikin presensi hilang.
+  for (int percobaan = 1; percobaan <= 2; percobaan++) {
+    WiFiClientSecure client;
+    HTTPClient https;
+    siapkanHttps(client, https, url);
+    https.addHeader("Content-Type", "application/json");
+    code = https.POST(body);
+
+    if (code != 200 && code != 409) {
+      Serial.print("[masuk] GAGAL POST (percobaan "); Serial.print(percobaan);
+      Serial.print("). HTTP: "); Serial.println(code);
+      if (code > 0) { Serial.print("[masuk] Response: "); Serial.println(https.getString()); }
+    } else {
+      Serial.print("[masuk] POST attendance selesai. HTTP: "); Serial.println(code);
+    }
+    https.end();
+
+    if (code == 200 || code == 409) break;
+    delay(300);
+  }
+
+  catatHasilRequestFirestore(code);
+  return code;
+}
+
+/** Catat ringkas setiap scan ke device_logs (audit + indikator perangkat online). */
+void kirimLogPerangkat(int fingerprintId, bool sukses, String keterangan) {
+  if (WiFi.status() != WL_CONNECTED || idToken == "" || !waktuValid()) return;
+
+  String url = "https://firestore.googleapis.com/v1/projects/" + String(FIREBASE_PROJECT_ID) +
+               "/databases/(default)/documents/device_logs?key=" + String(FIREBASE_API_KEY);
+
+  StaticJsonDocument<384> doc;
+  JsonObject fields = doc.createNestedObject("fields");
+  fields["fingerprintId"]["integerValue"] = fingerprintId;
+  fields["sukses"]["booleanValue"]        = sukses;
+  fields["keterangan"]["stringValue"]     = keterangan;
+  fields["waktu"]["timestampValue"]       = waktuIsoSekarang();
+
+  String body;
+  serializeJson(doc, body);
+
+  WiFiClientSecure client;
+  HTTPClient https;
+  siapkanHttps(client, https, url);
+  https.addHeader("Content-Type", "application/json");
+  https.POST(body);
+  https.end();
+}
+
+/**
+ * Tulis/timpa dokumen tetap `device_logs/heartbeat` supaya halaman "Perangkat" di web
+ * tahu alat masih online. Dokumennya SATU dan ditimpa terus (PATCH), jadi tidak
+ * membanjiri tabel log.
+ */
+void kirimHeartbeat() {
+  if (WiFi.status() != WL_CONNECTED || idToken == "" || !waktuValid()) return;
+
+  String url = "https://firestore.googleapis.com/v1/projects/" + String(FIREBASE_PROJECT_ID) +
+               "/databases/(default)/documents/device_logs/heartbeat?key=" + String(FIREBASE_API_KEY);
+
+  StaticJsonDocument<384> doc;
+  JsonObject fields = doc.createNestedObject("fields");
+  fields["fingerprintId"]["integerValue"] = 0;
+  fields["sukses"]["booleanValue"]        = true;
+  fields["keterangan"]["stringValue"]     = "Perangkat aktif (heartbeat)";
+  fields["waktu"]["timestampValue"]       = waktuIsoSekarang();
+
+  String body;
+  serializeJson(doc, body);
+
+  WiFiClientSecure client;
+  HTTPClient https;
+  siapkanHttps(client, https, url);
+  https.addHeader("Content-Type", "application/json");
+  int code = https.sendRequest("PATCH", body);
+  https.end();
+  catatHasilRequestFirestore(code);
+}
+
+/* ==========================================================================================
+ *  ENROLLMENT (daftar sidik jari baru dari web)
+ * ========================================================================================== */
+void jalankanModeEnrollment() {
+  Serial.println("[enroll] Mode enrollment dimulai...");
+  laporStatusEnroll("diproses", 0, "Alat merespons, menyiapkan pendaftaran...");
+
+  int idBaru = cariIdKosongTerkecil();
+  Serial.print("[enroll] ID kosong terkecil: "); Serial.println(idBaru);
+  if (idBaru == -1) {
+    tampilkanPesan("Gagal", "Memori Penuh");
+    bunyiError();
+    laporStatusEnroll("gagal", 0, "Memori sensor penuh (ID 1-127 sudah terpakai semua)");
+    return;
+  }
+
+  // ---------- Tahap 1 ----------
+  tampilkanPesan("Daftar Jari", "Tempel...");
+  laporStatusEnroll("diproses", 0, "Letakkan jari guru di sensor...");
+
+  int p = -1;
+  unsigned long mulai = millis();
+  while (p != FINGERPRINT_OK) {
+    p = finger.getImage();
+    if (p != FINGERPRINT_OK && p != FINGERPRINT_NOFINGER && p != FINGERPRINT_IMAGEFAIL) {
+      tampilkanPesan("Error", "Gambar!");
+      bunyiError();
+      laporStatusEnroll("gagal", 0, "Gagal mengambil gambar sidik jari (tahap 1)");
+      return;
+    }
+    if (millis() - mulai > 20000) {
+      tampilkanPesan("Waktu Habis", "Ulangi");
+      bunyiError();
+      laporStatusEnroll("gagal", 0, "Waktu tunggu habis, tidak ada jari yang ditempelkan");
+      return;
+    }
+    delay(40);
+  }
+
+  if (finger.image2Tz(1) != FINGERPRINT_OK) {
+    tampilkanPesan("Kurang Pas", "Ulangi");
+    bunyiError();
+    laporStatusEnroll("gagal", 0, "Kualitas gambar kurang baik (tahap 1). Bersihkan sensor & tempel jari lebih rata.");
+    return;
+  }
+
+  // ---------- Cek duplikat ----------
+  if (finger.fingerSearch() == FINGERPRINT_OK) {
+    int idTerdaftar = finger.fingerID;
+    Serial.print("[enroll] Jari SUDAH terdaftar sebagai ID #"); Serial.println(idTerdaftar);
+    tampilkanPesan("Sudah Ada", "ID #" + String(idTerdaftar));
+    bunyiDuplikat();
+    laporStatusEnroll("gagal", 0, "Jari ini sudah terdaftar sebagai ID #" + String(idTerdaftar) +
+                                  ". Gunakan jari lain atau hapus dulu ID tersebut.");
+    delay(1800);
+    return;
+  }
+
+  // ---------- Tahap 2 ----------
+  tampilkanPesan("Angkat", "Jari...");
+  laporStatusEnroll("diproses", 0, "Angkat jari dari sensor...");
+  delay(1200);
+  tungguJariDiangkat();
+
+  tampilkanPesan("Tempel Lagi", "Jari Sama");
+  laporStatusEnroll("diproses", 0, "Tempelkan jari yang sama sekali lagi...");
+
+  p = -1;
+  mulai = millis();
+  while (p != FINGERPRINT_OK) {
+    p = finger.getImage();
+    if (p != FINGERPRINT_OK && p != FINGERPRINT_NOFINGER && p != FINGERPRINT_IMAGEFAIL) {
+      tampilkanPesan("Error", "Gambar!");
+      bunyiError();
+      laporStatusEnroll("gagal", 0, "Gagal mengambil gambar sidik jari (tahap 2)");
+      return;
+    }
+    if (millis() - mulai > 20000) {
+      tampilkanPesan("Waktu Habis", "Ulangi");
+      bunyiError();
+      laporStatusEnroll("gagal", 0, "Waktu tunggu habis pada tempel jari kedua");
+      return;
+    }
+    delay(40);
+  }
+
+  if (finger.image2Tz(2) != FINGERPRINT_OK) {
+    tampilkanPesan("Kurang Pas", "Ulangi");
+    bunyiError();
+    laporStatusEnroll("gagal", 0, "Kualitas gambar kurang baik (tahap 2). Ulangi dengan posisi jari yang sama.");
+    return;
+  }
+
+  laporStatusEnroll("diproses", 0, "Memproses & menyimpan sidik jari...");
+
+  if (finger.createModel() != FINGERPRINT_OK) {
+    tampilkanPesan("Gagal", "Tidak Cocok");
+    bunyiError();
+    laporStatusEnroll("gagal", 0, "Dua hasil scan tidak cocok, ulangi dengan jari yang sama");
+    return;
+  }
+
+  if (finger.storeModel(idBaru) == FINGERPRINT_OK) {
+    tampilkanPesan("Berhasil!", "ID #" + String(idBaru));
+    bunyiSukses();
+    laporStatusEnroll("sukses", idBaru, "");
+    delay(1800);
+  } else {
+    tampilkanPesan("Gagal", "Simpan!");
+    bunyiError();
+    laporStatusEnroll("gagal", 0, "Gagal menyimpan model sidik jari ke memori sensor");
+  }
+}
+
+/** Cari ID sidik jari kosong terkecil (1-127). */
+int cariIdKosongTerkecil() {
+  for (int candidateId = 1; candidateId <= 127; candidateId++) {
+    if (finger.loadModel(candidateId) != FINGERPRINT_OK) return candidateId; // slot kosong
+    delay(5);
+  }
+  return -1;
+}
+
+/** Hapus template dari memori sensor lalu laporkan hasilnya ke web. */
+void jalankanHapusSidikJari(int fingerprintId) {
+  tampilkanPesan("Menghapus", "ID #" + String(fingerprintId));
+  uint8_t p = finger.deleteModel(fingerprintId);
+
+  if (p == FINGERPRINT_OK) {
+    Serial.print("[hapus] ID #"); Serial.print(fingerprintId); Serial.println(" berhasil dihapus.");
+    tampilkanPesan("Terhapus", "ID #" + String(fingerprintId));
+    bunyiSukses();
+    laporStatusHapus("sukses", "");
+  } else {
+    Serial.print("[hapus] Gagal menghapus ID #"); Serial.println(fingerprintId);
+    tampilkanPesan("Gagal Hapus", "ID #" + String(fingerprintId));
+    bunyiError();
+    laporStatusHapus("gagal", "Gagal menghapus template dari memori sensor");
+  }
+  delay(1200);
+}
+
+void laporStatusEnroll(String status, int fingerprintId, String pesan) {
+  String url = "https://firestore.googleapis.com/v1/projects/" + String(FIREBASE_PROJECT_ID) +
+               "/databases/(default)/documents/enroll_requests/current?key=" + String(FIREBASE_API_KEY);
+
+  StaticJsonDocument<512> doc;
+  JsonObject fields = doc.createNestedObject("fields");
+  fields["status"]["stringValue"] = status;
+  if (fingerprintId > 0) fields["fingerprintId"]["integerValue"] = fingerprintId;
+  if (pesan.length() > 0) fields["pesan"]["stringValue"] = pesan;
+  fields["respondedAt"]["timestampValue"] = waktuIsoSekarang();
+
+  String body;
+  serializeJson(doc, body);
+
+  WiFiClientSecure client;
+  HTTPClient https;
+  siapkanHttps(client, https, url);
+  https.addHeader("Content-Type", "application/json");
+  int code = https.sendRequest("PATCH", body);
+  https.end();
+  catatHasilRequestFirestore(code);
+}
+
+void laporStatusHapus(String status, String pesan) {
+  String url = "https://firestore.googleapis.com/v1/projects/" + String(FIREBASE_PROJECT_ID) +
+               "/databases/(default)/documents/delete_requests/current?key=" + String(FIREBASE_API_KEY);
+
+  StaticJsonDocument<384> doc;
+  JsonObject fields = doc.createNestedObject("fields");
+  fields["status"]["stringValue"] = status;
+  if (pesan.length() > 0) fields["pesan"]["stringValue"] = pesan;
+  fields["respondedAt"]["timestampValue"] = waktuIsoSekarang();
+
+  String body;
+  serializeJson(doc, body);
+
+  WiFiClientSecure client;
+  HTTPClient https;
+  siapkanHttps(client, https, url);
+  https.addHeader("Content-Type", "application/json");
+  int code = https.sendRequest("PATCH", body);
+  https.end();
+  catatHasilRequestFirestore(code);
+}
+
+/* ==========================================================================================
+ *  WIFI, AUTH, WAKTU, TAMPILAN
+ * ========================================================================================== */
+void hubungkanWiFi(bool tampilkanDiLayar) {
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);         // PENTING: power-save WiFi bikin HTTPS lambat & sering gagal
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  Serial.print("Menyambung WiFi");
+  unsigned long mulai = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - mulai < 12000) {
+    delay(300);
+    Serial.print(".");
+  }
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("WiFi tersambung. IP: "); Serial.println(WiFi.localIP());
+    if (tampilkanDiLayar) { tampilkanPesan("WiFi", "OK"); delay(500); }
+  } else {
+    Serial.println("Gagal sambung WiFi, akan dicoba lagi.");
+    if (tampilkanDiLayar) { tampilkanPesan("WiFi", "Gagal"); delay(800); }
+  }
+}
+
+/** Login anonim ke Firebase Auth untuk mendapatkan idToken. */
+void loginAnonim() {
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  String url = "https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=" + String(FIREBASE_API_KEY);
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient https;
+  https.setReuse(false);
+  https.setConnectTimeout(8000);
+  https.setTimeout(8000);
+  https.begin(client, url);
+  https.addHeader("Content-Type", "application/json");
+
+  int code = https.POST("{\"returnSecureToken\":true}");
+  if (code == 200) {
+    String payload = https.getString();
+    DynamicJsonDocument doc(2048);
+    if (!deserializeJson(doc, payload)) {
+      idToken = doc["idToken"].as<String>();
+      tokenObtainedAt = millis();
+      Serial.println("Login anonim berhasil.");
+    }
+  } else {
+    Serial.print("Login anonim gagal (HTTP "); Serial.print(code);
+    Serial.println("). Cek API key / aktifkan Anonymous Sign-in di Firebase Console.");
+  }
+  https.end();
+}
+
+void sinkronWaktu() {
+  configTime(7 * 3600, 0, "pool.ntp.org", "time.google.com", "time.nist.gov"); // WIB (GMT+7)
+  Serial.print("Sinkronisasi NTP");
+  unsigned long mulai = millis();
+  while (!waktuValid() && millis() - mulai < 8000) {
+    delay(300);
+    Serial.print(".");
+  }
+  Serial.println(waktuValid() ? " OK" : " GAGAL (akan dicoba lagi)");
+}
+
+/** true kalau jam sistem sudah masuk akal (bukan 1970). */
+bool waktuValid() {
+  return time(nullptr) > 1700000000L; // > 14 Nov 2023
+}
+
+String tanggalHariIni() {
+  time_t now = time(nullptr);
+  struct tm* t = localtime(&now);
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%04d-%02d-%02d", t->tm_year + 1900, t->tm_mon + 1, t->tm_mday);
+  return String(buf);
+}
+
+String waktuIsoSekarang() {
+  time_t now = time(nullptr);
+  struct tm* t = gmtime(&now); // Firestore timestampValue wajib UTC (Z)
+  char buf[32];
+  snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
+          t->tm_year + 1900, t->tm_mon + 1, t->tm_mday, t->tm_hour, t->tm_min, t->tm_sec);
+  return String(buf);
+}
+
+String jamSekarangFormatted() {
+  if (!waktuValid()) return "--:--:--";
+  time_t now = time(nullptr);
+  struct tm* t = localtime(&now);
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%02d:%02d:%02d", t->tm_hour, t->tm_min, t->tm_sec);
+  return String(buf);
+}
+
+/** Layar siaga: baris atas status sesi, baris bawah jam berjalan. */
+void tampilkanLayarSiaga() {
+  String baris1;
+  if (WiFi.status() != WL_CONNECTED)      baris1 = "WiFi Putus";
+  else if (!waktuValid())                 baris1 = "Sinkron Jam";
+  else if (sesiSedangAktif)               baris1 = namaSesiAktif.length() > 0 ? namaSesiAktif : "Sesi Aktif";
+  else                                    baris1 = "Menunggu Sesi";
+
+  tampilkanPesan(baris1, jamSekarangFormatted());
+}
+
+void tampilkanPesan(String baris1, String baris2) {
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(0, 10);
+  display.println(baris1);
+  display.setTextSize(2);
+  display.setCursor(0, 30);
+  display.println(baris2);
+  display.display();
+}
